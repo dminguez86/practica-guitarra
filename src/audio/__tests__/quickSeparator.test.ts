@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  analyzeStereoChannels,
   applyQuickPreset,
   processQuickSeparation,
 } from "../quickSeparator";
@@ -103,5 +104,16 @@ describe("Quick Mid/Side Vocal & Guitar Separator", () => {
     );
     expect(rms(noGuitar.left)).toBeLessThan(rms(sideL) * 0.25);
     expect(rms(onlyGuitar.left)).toBeGreaterThan(rms(sideL) * 0.9);
+  });
+
+  it("detects dual-mono audio (L === R) vs real stereo audio", () => {
+    const a = new Float32Array(1000);
+    const b = new Float32Array(1000);
+    for (let i = 0; i < 1000; i++) {
+      a[i] = Math.sin((2 * Math.PI * 440 * i) / sr);
+      b[i] = Math.cos((2 * Math.PI * 660 * i) / sr);
+    }
+    expect(analyzeStereoChannels(a, a).isNearMono).toBe(true);
+    expect(analyzeStereoChannels(a, b).isNearMono).toBe(false);
   });
 });

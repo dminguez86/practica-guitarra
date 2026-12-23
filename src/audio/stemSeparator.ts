@@ -234,17 +234,6 @@ async function getOrCreateSession(
     throw new DOMException("Operación cancelada", "AbortError");
   }
 
-  // Low-RAM session options on mobile (avoids cloning weights & huge memory arena)
-  const lowMemOptions: OrtModule.InferenceSession.SessionOptions = mobile
-    ? {
-        enableCpuMemArena: false,
-        enableMemPattern: false,
-        graphOptimizationLevel: "basic",
-      }
-    : {
-        graphOptimizationLevel: "all",
-      };
-
   if (wantWebGpu && (await detectWebGpuAvailable())) {
     onProgress({
       phase: "initializing",
@@ -254,8 +243,8 @@ async function getOrCreateSession(
     });
     try {
       const session = await ort.InferenceSession.create(modelBytes, {
-        ...lowMemOptions,
         executionProviders: ["webgpu"],
+        graphOptimizationLevel: "all",
       });
       modelBytes = null;
       cachedSession = session;
@@ -275,9 +264,13 @@ async function getOrCreateSession(
     backend: "wasm",
   });
 
+  // CRITICAL: graphOptimizationLevel: "disabled" + disabling CPU mem arena/pattern
+  // prevents std::bad_alloc inside WASM32 linear memory when loading htdemucs_6s_fp16weights.onnx.
   const session = await ort.InferenceSession.create(modelBytes!, {
-    ...lowMemOptions,
     executionProviders: ["wasm"],
+    enableCpuMemArena: false,
+    enableMemPattern: false,
+    graphOptimizationLevel: "disabled",
   });
   modelBytes = null;
   cachedSession = session;

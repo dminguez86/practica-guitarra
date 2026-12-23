@@ -11,6 +11,7 @@ import {
 } from "./audio/math";
 import { MetronomeEngine } from "./audio/metronome";
 import {
+  analyzeStereoChannels,
   applyQuickPreset,
   createInitialQuickMixerState,
   isQuickMixerBypassed,
@@ -100,10 +101,9 @@ export const App: React.FC = () => {
   const [countInBars, setCountInBars] = useState(0);
   const [countInBeat, setCountInBeat] = useState<number | null>(null);
 
-  // Separator Mode (defaults to Instant Quick Mode on mobile to prevent OOM crashes)
-  const [sepMode, setSepMode] = useState<SeparatorMode>(() =>
-    isMobile ? "quick" : "quick"
-  );
+  // Separator Mode (auto-switches to AI mode when a mono/dual-mono audio is loaded)
+  const [sepMode, setSepMode] = useState<SeparatorMode>("quick");
+  const [isNearMono, setIsNearMono] = useState(false);
 
   // Quick Mode (Mid/Side instant)
   const [quickState, setQuickState] = useState<QuickMixerState>(() =>
@@ -386,6 +386,11 @@ export const App: React.FC = () => {
     setCountInBeat(null);
     originalBufferRef.current = buffer;
     setAudioBuffer(buffer);
+    const chL = buffer.getChannelData(0);
+    const chR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : chL;
+    const stereo = analyzeStereoChannels(chL, chR);
+    setIsNearMono(stereo.isNearMono);
+    setSepMode(stereo.isNearMono ? "ai" : "quick");
     setFileName(name);
     setDuration(buffer.duration);
     setCurrentTime(0);
@@ -843,6 +848,7 @@ export const App: React.FC = () => {
 
             <StemSeparatorPanel
               isMobile={isMobile}
+              isNearMono={isNearMono}
               mode={sepMode}
               onModeChange={handleModeChange}
               quickState={quickState}

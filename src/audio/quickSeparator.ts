@@ -249,3 +249,53 @@ export function processQuickSeparation(
 
   return { left: outL, right: outR };
 }
+
+export interface StereoAnalysis {
+  isNearMono: boolean;
+  sideToMidRatio: number;
+  correlation: number;
+}
+
+/**
+ * Samples stereo L/R difference across the track to detect mono / dual-mono audio
+ * (e.g. WhatsApp recordings where L ≈ R so Mid/Side vocal cancellation cannot work).
+ */
+export function analyzeStereoChannels(
+  left: Float32Array,
+  right: Float32Array
+): StereoAnalysis {
+  const len = Math.min(left.length, right.length);
+  if (len === 0) {
+    return { isNearMono: true, sideToMidRatio: 0, correlation: 1 };
+  }
+  const stride = Math.max(1, Math.floor(len / 80000));
+  let sumL2 = 0;
+  let sumR2 = 0;
+  let sumLR = 0;
+  let sumMid2 = 0;
+  let sumSide2 = 0;
+
+  for (let i = 0; i < len; i += stride) {
+    const l = left[i];
+    const r = right[i];
+    sumL2 += l * l;
+    sumR2 += r * r;
+    sumLR += l * r;
+    const m = 0.5 * (l + r);
+    const s = 0.5 * (l - r);
+    sumMid2 += m * m;
+    sumSide2 += s * s;
+  }
+
+  const rmsMid = Math.sqrt(sumMid2);
+  const rmsSide = Math.sqrt(sumSide2);
+  const sideToMidRatio = rmsMid > 1e-9 ? rmsSide / rmsMid : 0;
+  const denom = Math.sqrt(sumL2 * sumR2);
+  const correlation = denom > 1e-12 ? sumLR / denom : 1;
+
+  return {
+    isNearMono: sideToMidRatio < 0.08 || correlation > 0.985,
+    sideToMidRatio,
+    correlation,
+  };
+}

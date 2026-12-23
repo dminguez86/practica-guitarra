@@ -34,6 +34,7 @@ export type SeparatorMode = "quick" | "ai";
 
 interface StemSeparatorPanelProps {
   isMobile: boolean;
+  isNearMono: boolean;
   mode: SeparatorMode;
   onModeChange: (mode: SeparatorMode) => void;
   // Quick mode props
@@ -74,6 +75,7 @@ interface StemSeparatorPanelProps {
 
 export const StemSeparatorPanel: React.FC<StemSeparatorPanelProps> = ({
   isMobile,
+  isNearMono,
   mode,
   onModeChange,
   quickState,
@@ -156,6 +158,22 @@ export const StemSeparatorPanel: React.FC<StemSeparatorPanelProps> = ({
       {/* ==================== QUICK MODE (INSTANT, ZERO-CRASH) ==================== */}
       {mode === "quick" && (
         <div>
+          {isNearMono && (
+            <div className="mb-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <div>
+                <strong>Audio mono detectado (L = R):</strong> el Modo rápido necesita audio estéreo para cancelar la voz del centro, por lo que no puede separar guitarra y voz en este archivo.{" "}
+                <button
+                  type="button"
+                  onClick={() => onModeChange("ai")}
+                  className="font-bold text-amber-300 underline hover:text-amber-100"
+                >
+                  Usar Modo IA (6 pistas)
+                </button>{" "}
+                (funciona incluso en grabaciones mono).
+              </div>
+            </div>
+          )}
           <p className="mb-3 text-xs text-zinc-400">
             Procesado instantáneo sin descargas ni consumo extra de memoria (ideal para canciones largas en el móvil). Separa la <strong className="text-zinc-200">voz central</strong> de las <strong className="text-zinc-200">guitarras e instrumentos estéreo</strong> conservando los graves.
           </p>
