@@ -112,15 +112,15 @@ export const LoopMarkersPanel: React.FC<LoopMarkersPanelProps> = ({
         {/* Set A / Set B + Nudge */}
         <div className="grid grid-cols-2 gap-3">
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1.5">
               <button
                 type="button"
                 onClick={onSetA}
-                className="rounded-lg bg-amber-500/15 px-2.5 py-1.5 text-xs font-bold text-amber-300 ring-1 ring-amber-500/40 transition hover:bg-amber-500/25 active:scale-95"
+                className="shrink-0 whitespace-nowrap rounded-lg bg-amber-500/15 px-2 py-1.5 text-xs font-bold text-amber-300 ring-1 ring-amber-500/40 transition hover:bg-amber-500/25 active:scale-95"
               >
                 Marcar A
               </button>
-              <span className="font-mono text-sm font-semibold text-zinc-200">
+              <span className="whitespace-nowrap font-mono text-xs font-semibold text-zinc-200 sm:text-sm">
                 {loopA !== null ? formatTime(loopA, true) : "--:--.-"}
               </span>
             </div>
@@ -145,15 +145,15 @@ export const LoopMarkersPanel: React.FC<LoopMarkersPanelProps> = ({
           </div>
 
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1.5">
               <button
                 type="button"
                 onClick={onSetB}
-                className="rounded-lg bg-amber-500/15 px-2.5 py-1.5 text-xs font-bold text-amber-300 ring-1 ring-amber-500/40 transition hover:bg-amber-500/25 active:scale-95"
+                className="shrink-0 whitespace-nowrap rounded-lg bg-amber-500/15 px-2 py-1.5 text-xs font-bold text-amber-300 ring-1 ring-amber-500/40 transition hover:bg-amber-500/25 active:scale-95"
               >
                 Marcar B
               </button>
-              <span className="font-mono text-sm font-semibold text-zinc-200">
+              <span className="whitespace-nowrap font-mono text-xs font-semibold text-zinc-200 sm:text-sm">
                 {loopB !== null ? formatTime(loopB, true) : "--:--.-"}
               </span>
             </div>

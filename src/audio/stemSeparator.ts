@@ -19,6 +19,7 @@ const OVERLAP_SAMPLES = Math.floor(SEGMENT_SAMPLES / 4); // 85,995
 const STRIDE_SAMPLES = SEGMENT_SAMPLES - OVERLAP_SAMPLES; // 257,985
 
 export type InferenceBackend = "webgpu" | "wasm";
+export type BackendPreference = "auto" | "wasm" | "webgpu";
 
 export interface SeparationProgress {
   phase: "downloading" | "initializing" | "separating";
@@ -40,6 +41,30 @@ let cachedOrt: typeof OrtModule | null = null;
 let cachedSession: OrtModule.InferenceSession | null = null;
 let cachedBackend: InferenceBackend | null = null;
 
+/**
+ * Detects mobile/low-memory devices where WebGPU ONNX shader compilation
+ * frequently crashes the browser renderer process.
+ */
+export function isMobileDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/Android|iPhone|iPad|iPod|Mobile|SamsungBrowser/i.test(ua)) {
+    return true;
+  }
+  const devMem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+  if (typeof devMem === "number" && devMem <= 4) {
+    return true;
+  }
+  if (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function detectWebGpuAvailable(): Promise<boolean> {
   if (typeof navigator === "undefined" || !("gpu" in navigator)) {
     return false;
@@ -53,6 +78,10 @@ export async function detectWebGpuAvailable(): Promise<boolean> {
   }
 }
 
+/**
+ * Downloads the model into Cache API without duplicating the 136 MB buffer in RAM,
+ * then returns a single Uint8Array for session creation.
+ */
 async function fetchModelBytesWithCache(
   onProgress: (p: SeparationProgress) => void,
   signal: AbortSignal
@@ -72,7 +101,7 @@ async function fetchModelBytesWithCache(
         return new Uint8Array(buf);
       }
     } catch {
-      // Cache API unavailable or blocked; fall through to network fetch
+      // Cache API unavailable; fall through to network fetch
     }
   }
 
@@ -118,23 +147,18 @@ async function fetchModelBytesWithCache(
     }
   }
 
-  const combined = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  // 3. Persist in Cache API for future sessions
+  // Save to Cache API using a Blob from chunks BEFORE assembling the single Uint8Array,
+  // avoiding a 2x 136 MB ArrayBuffer copy in JS heap!
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
+      const blob = new Blob(chunks as BlobPart[], { type: "application/octet-stream" });
       await cache.put(
         STEM_MODEL_URL,
-        new Response(combined.slice().buffer, {
+        new Response(blob, {
           headers: {
             "Content-Type": "application/octet-stream",
-            "Content-Length": String(combined.byteLength),
+            "Content-Length": String(loaded),
           },
         })
       );
@@ -143,34 +167,85 @@ async function fetchModelBytesWithCache(
     }
   }
 
+  // Assemble single contiguous Uint8Array and immediately free chunks
+  const combined = new Uint8Array(loaded);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    combined.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+    chunks[i] = new Uint8Array(0);
+  }
+  chunks.length = 0;
+
   return combined;
 }
 
 async function getOrCreateSession(
+  preference: BackendPreference,
   onProgress: (p: SeparationProgress) => void,
   signal: AbortSignal
-): Promise<{ ort: typeof OrtModule; session: OrtModule.InferenceSession; backend: InferenceBackend }> {
+): Promise<{
+  ort: typeof OrtModule;
+  session: OrtModule.InferenceSession;
+  backend: InferenceBackend;
+}> {
+  const mobile = isMobileDevice();
+  const wantWebGpu =
+    preference === "webgpu" || (preference === "auto" && !mobile);
+
+  // Reuse cached session if it matches desired backend
   if (cachedOrt && cachedSession && cachedBackend) {
-    return { ort: cachedOrt, session: cachedSession, backend: cachedBackend };
+    if (
+      preference === "auto" ||
+      preference === cachedBackend
+    ) {
+      return { ort: cachedOrt, session: cachedSession, backend: cachedBackend };
+    }
+    // User explicitly switched backend: release old session first to free RAM
+    try {
+      await cachedSession.release();
+    } catch {
+      // ignore
+    }
+    cachedSession = null;
+    cachedBackend = null;
   }
 
-  const ort = await import("onnxruntime-web");
+  const ort = cachedOrt ?? (await import("onnxruntime-web"));
   cachedOrt = ort;
 
   // Configure ONNX Runtime Web WASM paths served from /ort/
   ort.env.wasm.wasmPaths = "/ort/";
-  const hasSab = typeof SharedArrayBuffer !== "undefined";
-  ort.env.wasm.numThreads = hasSab
-    ? Math.min(4, navigator.hardwareConcurrency || 2)
-    : 1;
+  const hasSab =
+    typeof SharedArrayBuffer !== "undefined" &&
+    typeof crossOriginIsolated !== "undefined" &&
+    crossOriginIsolated;
+  // Single-threaded WASM + no worker proxy on mobile to minimize peak RAM
+  ort.env.wasm.numThreads =
+    mobile || !hasSab ? 1 : Math.min(4, navigator.hardwareConcurrency || 2);
+  ort.env.wasm.proxy = false;
 
-  const modelBytes = await fetchModelBytesWithCache(onProgress, signal);
+  let modelBytes: Uint8Array | null = await fetchModelBytesWithCache(
+    onProgress,
+    signal
+  );
   if (signal.aborted) {
+    modelBytes = null;
     throw new DOMException("Operación cancelada", "AbortError");
   }
 
-  const canWebGpu = await detectWebGpuAvailable();
-  if (canWebGpu) {
+  // Low-RAM session options on mobile (avoids cloning weights & huge memory arena)
+  const lowMemOptions: OrtModule.InferenceSession.SessionOptions = mobile
+    ? {
+        enableCpuMemArena: false,
+        enableMemPattern: false,
+        graphOptimizationLevel: "basic",
+      }
+    : {
+        graphOptimizationLevel: "all",
+      };
+
+  if (wantWebGpu && (await detectWebGpuAvailable())) {
     onProgress({
       phase: "initializing",
       percent: 10,
@@ -179,9 +254,10 @@ async function getOrCreateSession(
     });
     try {
       const session = await ort.InferenceSession.create(modelBytes, {
+        ...lowMemOptions,
         executionProviders: ["webgpu"],
-        graphOptimizationLevel: "all",
       });
+      modelBytes = null;
       cachedSession = session;
       cachedBackend = "webgpu";
       return { ort, session, backend: "webgpu" };
@@ -193,14 +269,17 @@ async function getOrCreateSession(
   onProgress({
     phase: "initializing",
     percent: 15,
-    message: "Inicializando modelo IA en WASM (CPU)...",
+    message: mobile
+      ? "Inicializando modelo IA en WASM (modo bajo consumo de memoria)..."
+      : "Inicializando modelo IA en WASM (CPU)...",
     backend: "wasm",
   });
 
-  const session = await ort.InferenceSession.create(modelBytes, {
+  const session = await ort.InferenceSession.create(modelBytes!, {
+    ...lowMemOptions,
     executionProviders: ["wasm"],
-    graphOptimizationLevel: "all",
   });
+  modelBytes = null;
   cachedSession = session;
   cachedBackend = "wasm";
   return { ort, session, backend: "wasm" };
@@ -214,9 +293,14 @@ export async function separateStemsInBrowser(
   audioBuffer: AudioBuffer,
   range: { startTime: number; endTime: number } | null,
   onProgress: (p: SeparationProgress) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  backendPreference: BackendPreference = "auto"
 ): Promise<SeparationOutput> {
-  const { ort, session, backend } = await getOrCreateSession(onProgress, signal);
+  const { ort, session, backend } = await getOrCreateSession(
+    backendPreference,
+    onProgress,
+    signal
+  );
 
   if (signal.aborted) {
     throw new DOMException("Operación cancelada", "AbortError");
@@ -272,7 +356,7 @@ export async function separateStemsInBrowser(
     });
 
     // Yield to browser UI so progress bar and Cancel button stay responsive
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 20));
 
     const segStart = c * STRIDE_SAMPLES;
     const segEnd = Math.min(segStart + SEGMENT_SAMPLES, totalSamples);

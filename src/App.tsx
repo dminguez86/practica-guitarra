@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GuitarAudioEngine } from "./audio/audioEngine";
 import { createDemoGuitarAudioBuffer } from "./audio/demoRiff";
 import {
@@ -10,6 +10,14 @@ import {
   type TimeSignature,
 } from "./audio/math";
 import { MetronomeEngine } from "./audio/metronome";
+import {
+  applyQuickPreset,
+  createInitialQuickMixerState,
+  isQuickMixerBypassed,
+  processQuickSeparation,
+  type QuickMixerState,
+  type QuickPresetId,
+} from "./audio/quickSeparator";
 import { exportProcessedWav } from "./audio/soundtouchOffline";
 import {
   applyStemPreset,
@@ -22,7 +30,9 @@ import {
   type StemPresetId,
 } from "./audio/stemMixer";
 import {
+  isMobileDevice,
   separateStemsInBrowser,
+  type BackendPreference,
   type InferenceBackend,
   type SeparationOutput,
   type SeparationProgress,
@@ -34,11 +44,16 @@ import { Header } from "./components/Header";
 import { LoopMarkersPanel } from "./components/LoopMarkersPanel";
 import { MetronomePanel } from "./components/MetronomePanel";
 import { SpeedPitchPanel } from "./components/SpeedPitchPanel";
-import { StemSeparatorPanel } from "./components/StemSeparatorPanel";
+import {
+  StemSeparatorPanel,
+  type SeparatorMode,
+} from "./components/StemSeparatorPanel";
 import { TransportBar } from "./components/TransportBar";
 import { WaveformCanvas } from "./components/WaveformCanvas";
 
 export const App: React.FC = () => {
+  const isMobile = useMemo(() => isMobileDevice(), []);
+
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
   const originalBufferRef = useRef<AudioBuffer | null>(null);
 
@@ -85,12 +100,26 @@ export const App: React.FC = () => {
   const [countInBars, setCountInBars] = useState(0);
   const [countInBeat, setCountInBeat] = useState<number | null>(null);
 
+  // Separator Mode (defaults to Instant Quick Mode on mobile to prevent OOM crashes)
+  const [sepMode, setSepMode] = useState<SeparatorMode>(() =>
+    isMobile ? "quick" : "quick"
+  );
+
+  // Quick Mode (Mid/Side instant)
+  const [quickState, setQuickState] = useState<QuickMixerState>(() =>
+    createInitialQuickMixerState()
+  );
+  const [activeQuickPreset, setActiveQuickPreset] = useState<QuickPresetId | null>(
+    "all"
+  );
+
   // AI Stem Separation
   const [isSeparating, setIsSeparating] = useState(false);
   const [sepProgress, setSepProgress] = useState<SeparationProgress | null>(null);
   const [sepError, setSepError] = useState<string | null>(null);
   const [sepOutput, setSepOutput] = useState<SeparationOutput | null>(null);
   const [sepBackend, setSepBackend] = useState<InferenceBackend | null>(null);
+  const [backendPref, setBackendPref] = useState<BackendPreference>("auto");
   const [stemMixerState, setStemMixerState] = useState<StemMixerState>(() =>
     createInitialStemMixerState()
   );
@@ -256,7 +285,36 @@ export const App: React.FC = () => {
     metroRef.current?.setVolume(metroVolume);
   }, [metroVolume]);
 
-  // Apply stem mix into active AudioBuffer whenever stems or mixer sliders change
+  // Apply Quick Mode (instant Mid/Side) into active AudioBuffer
+  const applyQuickMixToEngine = useCallback((nextQuick: QuickMixerState) => {
+    const engine = engineRef.current;
+    const orig = originalBufferRef.current;
+    if (!engine || !orig) return;
+
+    if (isQuickMixerBypassed(nextQuick)) {
+      engine.replaceBufferKeepPosition(orig);
+      setAudioBuffer(orig);
+      return;
+    }
+
+    const ctx = engine.ensureContext();
+    const origL = orig.getChannelData(0);
+    const origR = orig.numberOfChannels > 1 ? orig.getChannelData(1) : origL;
+    const processed = processQuickSeparation(
+      origL,
+      origR,
+      orig.sampleRate,
+      nextQuick
+    );
+    const nextBuf = ctx.createBuffer(2, processed.left.length, orig.sampleRate);
+    nextBuf.getChannelData(0).set(processed.left);
+    nextBuf.getChannelData(1).set(processed.right);
+
+    engine.replaceBufferKeepPosition(nextBuf);
+    setAudioBuffer(nextBuf);
+  }, []);
+
+  // Apply AI stem mix into active AudioBuffer
   const applyStemMixToEngine = useCallback(
     (output: SeparationOutput, nextState: StemMixerState) => {
       const engine = engineRef.current;
@@ -322,6 +380,8 @@ export const App: React.FC = () => {
     demoMarkers?: SectionMarker[]
   ) => {
     clearStemState();
+    setQuickState(createInitialQuickMixerState());
+    setActiveQuickPreset("all");
     metroRef.current?.cancelCountIn();
     setCountInBeat(null);
     originalBufferRef.current = buffer;
@@ -375,6 +435,34 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleModeChange = (nextMode: SeparatorMode) => {
+    setSepMode(nextMode);
+    if (nextMode === "quick") {
+      applyQuickMixToEngine(quickState);
+    } else if (sepOutput) {
+      applyStemMixToEngine(sepOutput, stemMixerState);
+    } else if (originalBufferRef.current && engineRef.current) {
+      engineRef.current.replaceBufferKeepPosition(originalBufferRef.current);
+      setAudioBuffer(originalBufferRef.current);
+    }
+  };
+
+  // Quick mode handlers
+  const handleApplyQuickPreset = (presetId: QuickPresetId) => {
+    const next = applyQuickPreset(presetId);
+    setQuickState(next);
+    setActiveQuickPreset(presetId);
+    applyQuickMixToEngine(next);
+  };
+
+  const updateQuick = (patch: Partial<QuickMixerState>) => {
+    const next = { ...quickState, ...patch };
+    setQuickState(next);
+    setActiveQuickPreset(null);
+    applyQuickMixToEngine(next);
+  };
+
+  // AI mode handlers
   const handleRunSeparation = async (onlyLoop: boolean) => {
     const orig = originalBufferRef.current;
     if (!orig) return;
@@ -404,7 +492,8 @@ export const App: React.FC = () => {
           setSepProgress(p);
           if (p.backend) setSepBackend(p.backend);
         },
-        controller.signal
+        controller.signal,
+        backendPref
       );
 
       const initialMixer = createInitialStemMixerState();
@@ -420,7 +509,7 @@ export const App: React.FC = () => {
         setSepError(
           err instanceof Error
             ? `Error al separar pistas: ${err.message}`
-            : "No se pudieron separar las pistas. En móvil prueba con un bucle A-B más corto."
+            : "No se pudieron separar las pistas. En móvil prueba con Separar bucle A-B o el Modo rápido."
         );
       }
     } finally {
@@ -432,6 +521,8 @@ export const App: React.FC = () => {
   const handleRestoreOriginalAudio = () => {
     const orig = originalBufferRef.current;
     clearStemState();
+    setQuickState(createInitialQuickMixerState());
+    setActiveQuickPreset("all");
     if (orig && engineRef.current) {
       engineRef.current.replaceBufferKeepPosition(orig);
       setAudioBuffer(orig);
@@ -751,6 +842,26 @@ export const App: React.FC = () => {
             />
 
             <StemSeparatorPanel
+              isMobile={isMobile}
+              mode={sepMode}
+              onModeChange={handleModeChange}
+              quickState={quickState}
+              activeQuickPreset={activeQuickPreset}
+              onApplyQuickPreset={handleApplyQuickPreset}
+              onQuickVocalVolume={(v) => updateQuick({ vocalVolume: v })}
+              onQuickGuitarVolume={(v) => updateQuick({ guitarVolume: v })}
+              onQuickToggleVocalMute={() =>
+                updateQuick({ vocalMuted: !quickState.vocalMuted })
+              }
+              onQuickToggleVocalSolo={() =>
+                updateQuick({ vocalSolo: !quickState.vocalSolo })
+              }
+              onQuickToggleGuitarMute={() =>
+                updateQuick({ guitarMuted: !quickState.guitarMuted })
+              }
+              onQuickToggleGuitarSolo={() =>
+                updateQuick({ guitarSolo: !quickState.guitarSolo })
+              }
               hasValidLoop={hasValidLoop}
               loopA={loopA}
               loopB={loopB}
@@ -766,6 +877,8 @@ export const App: React.FC = () => {
                   : null
               }
               backend={sepBackend}
+              backendPreference={backendPref}
+              onBackendPreferenceChange={setBackendPref}
               mixerState={stemMixerState}
               activePreset={activeStemPreset}
               onSeparateFull={() => void handleRunSeparation(false)}
