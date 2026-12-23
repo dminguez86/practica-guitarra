@@ -127,6 +127,27 @@ export class GuitarAudioEngine {
     this.callbacks.onTimeUpdate(0);
   }
 
+  /**
+   * Swaps the active AudioBuffer while preserving current playhead & playback state
+   * (used for seamless live stem remixing).
+   */
+  public replaceBufferKeepPosition(buffer: AudioBuffer): void {
+    const wasPlaying = this.isPlaying;
+    const savedTime = this.getCurrentTime();
+    this.audioBuffer = buffer;
+    this.srcLeft = buffer.getChannelData(0);
+    this.srcRight =
+      buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : this.srcLeft;
+    const clampedSec = Math.max(0, Math.min(buffer.duration, savedTime));
+    this.currentFrame = Math.floor(clampedSec * buffer.sampleRate);
+
+    if (wasPlaying) {
+      this.play();
+    } else {
+      this.callbacks.onTimeUpdate(clampedSec);
+    }
+  }
+
   public getBuffer(): AudioBuffer | null {
     return this.audioBuffer;
   }

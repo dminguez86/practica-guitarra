@@ -11,6 +11,22 @@ import {
 } from "./audio/math";
 import { MetronomeEngine } from "./audio/metronome";
 import { exportProcessedWav } from "./audio/soundtouchOffline";
+import {
+  applyStemPreset,
+  createInitialStemMixerState,
+  remixStemsStereo,
+  resampleStereoLinear,
+  spliceRegionIntoStereo,
+  type StemId,
+  type StemMixerState,
+  type StemPresetId,
+} from "./audio/stemMixer";
+import {
+  separateStemsInBrowser,
+  type InferenceBackend,
+  type SeparationOutput,
+  type SeparationProgress,
+} from "./audio/stemSeparator";
 import { DropZone } from "./components/DropZone";
 import { EqBalancePanel } from "./components/EqBalancePanel";
 import { ExportPanel } from "./components/ExportPanel";
@@ -18,11 +34,14 @@ import { Header } from "./components/Header";
 import { LoopMarkersPanel } from "./components/LoopMarkersPanel";
 import { MetronomePanel } from "./components/MetronomePanel";
 import { SpeedPitchPanel } from "./components/SpeedPitchPanel";
+import { StemSeparatorPanel } from "./components/StemSeparatorPanel";
 import { TransportBar } from "./components/TransportBar";
 import { WaveformCanvas } from "./components/WaveformCanvas";
 
 export const App: React.FC = () => {
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
+  const originalBufferRef = useRef<AudioBuffer | null>(null);
+
   const [fileName, setFileName] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -65,6 +84,18 @@ export const App: React.FC = () => {
   const [activeBeat, setActiveBeat] = useState<number | null>(null);
   const [countInBars, setCountInBars] = useState(0);
   const [countInBeat, setCountInBeat] = useState<number | null>(null);
+
+  // AI Stem Separation
+  const [isSeparating, setIsSeparating] = useState(false);
+  const [sepProgress, setSepProgress] = useState<SeparationProgress | null>(null);
+  const [sepError, setSepError] = useState<string | null>(null);
+  const [sepOutput, setSepOutput] = useState<SeparationOutput | null>(null);
+  const [sepBackend, setSepBackend] = useState<InferenceBackend | null>(null);
+  const [stemMixerState, setStemMixerState] = useState<StemMixerState>(() =>
+    createInitialStemMixerState()
+  );
+  const [activeStemPreset, setActiveStemPreset] = useState<StemPresetId | null>("all");
+  const sepAbortRef = useRef<AbortController | null>(null);
 
   // Export
   const [isExporting, setIsExporting] = useState(false);
@@ -177,6 +208,7 @@ export const App: React.FC = () => {
     engineRef.current = engine;
 
     return () => {
+      sepAbortRef.current?.abort();
       engine.dispose();
       metro.dispose();
     };
@@ -224,9 +256,75 @@ export const App: React.FC = () => {
     metroRef.current?.setVolume(metroVolume);
   }, [metroVolume]);
 
-  const resetTrackState = (buffer: AudioBuffer, name: string, demoMarkers?: SectionMarker[]) => {
+  // Apply stem mix into active AudioBuffer whenever stems or mixer sliders change
+  const applyStemMixToEngine = useCallback(
+    (output: SeparationOutput, nextState: StemMixerState) => {
+      const engine = engineRef.current;
+      const orig = originalBufferRef.current;
+      if (!engine || !orig) return;
+
+      const ctx = engine.ensureContext();
+      const mixed44k = remixStemsStereo(output.stems, nextState);
+      const resampled = resampleStereoLinear(
+        mixed44k.left,
+        mixed44k.right,
+        output.sampleRate,
+        orig.sampleRate
+      );
+
+      let finalLeft: Float32Array;
+      let finalRight: Float32Array;
+
+      if (output.isLoopOnly) {
+        const origL = orig.getChannelData(0);
+        const origR =
+          orig.numberOfChannels > 1 ? orig.getChannelData(1) : origL;
+        const startFrame = Math.floor(output.startTime * orig.sampleRate);
+        const spliced = spliceRegionIntoStereo(
+          origL,
+          origR,
+          resampled.left,
+          resampled.right,
+          startFrame,
+          orig.sampleRate
+        );
+        finalLeft = spliced.left;
+        finalRight = spliced.right;
+      } else {
+        finalLeft = resampled.left;
+        finalRight = resampled.right;
+      }
+
+      const nextBuf = ctx.createBuffer(2, finalLeft.length, orig.sampleRate);
+      nextBuf.getChannelData(0).set(finalLeft);
+      nextBuf.getChannelData(1).set(finalRight);
+
+      engine.replaceBufferKeepPosition(nextBuf);
+      setAudioBuffer(nextBuf);
+    },
+    []
+  );
+
+  const clearStemState = useCallback(() => {
+    sepAbortRef.current?.abort();
+    sepAbortRef.current = null;
+    setIsSeparating(false);
+    setSepProgress(null);
+    setSepError(null);
+    setSepOutput(null);
+    setStemMixerState(createInitialStemMixerState());
+    setActiveStemPreset("all");
+  }, []);
+
+  const resetTrackState = (
+    buffer: AudioBuffer,
+    name: string,
+    demoMarkers?: SectionMarker[]
+  ) => {
+    clearStemState();
     metroRef.current?.cancelCountIn();
     setCountInBeat(null);
+    originalBufferRef.current = buffer;
     setAudioBuffer(buffer);
     setFileName(name);
     setDuration(buffer.duration);
@@ -275,6 +373,110 @@ export const App: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const handleRunSeparation = async (onlyLoop: boolean) => {
+    const orig = originalBufferRef.current;
+    if (!orig) return;
+
+    const range =
+      onlyLoop && loopA !== null && loopB !== null && loopB > loopA + 0.05
+        ? { startTime: loopA, endTime: loopB }
+        : null;
+
+    sepAbortRef.current?.abort();
+    const controller = new AbortController();
+    sepAbortRef.current = controller;
+
+    setIsSeparating(true);
+    setSepError(null);
+    setSepProgress({
+      phase: "downloading",
+      percent: 0,
+      message: "Preparando separador IA...",
+    });
+
+    try {
+      const output = await separateStemsInBrowser(
+        orig,
+        range,
+        (p) => {
+          setSepProgress(p);
+          if (p.backend) setSepBackend(p.backend);
+        },
+        controller.signal
+      );
+
+      const initialMixer = createInitialStemMixerState();
+      setSepOutput(output);
+      setSepBackend(output.backend);
+      setStemMixerState(initialMixer);
+      setActiveStemPreset("all");
+      applyStemMixToEngine(output, initialMixer);
+    } catch (err) {
+      if ((err as { name?: string })?.name === "AbortError") {
+        setSepError("Separación cancelada.");
+      } else {
+        setSepError(
+          err instanceof Error
+            ? `Error al separar pistas: ${err.message}`
+            : "No se pudieron separar las pistas. En móvil prueba con un bucle A-B más corto."
+        );
+      }
+    } finally {
+      setIsSeparating(false);
+      sepAbortRef.current = null;
+    }
+  };
+
+  const handleRestoreOriginalAudio = () => {
+    const orig = originalBufferRef.current;
+    clearStemState();
+    if (orig && engineRef.current) {
+      engineRef.current.replaceBufferKeepPosition(orig);
+      setAudioBuffer(orig);
+    }
+  };
+
+  const handleApplyStemPreset = (presetId: StemPresetId) => {
+    if (!sepOutput) return;
+    const next = applyStemPreset(presetId);
+    setStemMixerState(next);
+    setActiveStemPreset(presetId);
+    applyStemMixToEngine(sepOutput, next);
+  };
+
+  const handleStemVolumeChange = (id: StemId, volume: number) => {
+    if (!sepOutput) return;
+    const next: StemMixerState = {
+      ...stemMixerState,
+      [id]: { ...stemMixerState[id], volume },
+    };
+    setStemMixerState(next);
+    setActiveStemPreset(null);
+    applyStemMixToEngine(sepOutput, next);
+  };
+
+  const handleToggleStemMute = (id: StemId) => {
+    if (!sepOutput) return;
+    const next: StemMixerState = {
+      ...stemMixerState,
+      [id]: { ...stemMixerState[id], muted: !stemMixerState[id].muted },
+    };
+    setStemMixerState(next);
+    setActiveStemPreset(null);
+    applyStemMixToEngine(sepOutput, next);
+  };
+
+  const handleToggleStemSolo = (id: StemId) => {
+    if (!sepOutput) return;
+    const next: StemMixerState = {
+      ...stemMixerState,
+      [id]: { ...stemMixerState[id], solo: !stemMixerState[id].solo },
+    };
+    setStemMixerState(next);
+    setActiveStemPreset(null);
+    applyStemMixToEngine(sepOutput, next);
   };
 
   const handlePlayPause = useCallback(() => {
@@ -345,7 +547,6 @@ export const App: React.FC = () => {
       setLoopB(t);
       setLoopEnabled(true);
     } else {
-      // Swap if user marked B before A
       setLoopB(loopA);
       setLoopA(t);
       setLoopEnabled(true);
@@ -549,6 +750,34 @@ export const App: React.FC = () => {
               }}
             />
 
+            <StemSeparatorPanel
+              hasValidLoop={hasValidLoop}
+              loopA={loopA}
+              loopB={loopB}
+              duration={duration}
+              isSeparating={isSeparating}
+              progress={sepProgress}
+              error={sepError}
+              hasStems={sepOutput !== null}
+              stemsAreLoopOnly={sepOutput?.isLoopOnly ?? false}
+              separatedRange={
+                sepOutput
+                  ? { startTime: sepOutput.startTime, endTime: sepOutput.endTime }
+                  : null
+              }
+              backend={sepBackend}
+              mixerState={stemMixerState}
+              activePreset={activeStemPreset}
+              onSeparateFull={() => void handleRunSeparation(false)}
+              onSeparateLoop={() => void handleRunSeparation(true)}
+              onCancel={() => sepAbortRef.current?.abort()}
+              onClearStems={handleRestoreOriginalAudio}
+              onApplyPreset={handleApplyStemPreset}
+              onStemVolumeChange={handleStemVolumeChange}
+              onToggleMute={handleToggleStemMute}
+              onToggleSolo={handleToggleStemSolo}
+            />
+
             <LoopMarkersPanel
               duration={duration}
               currentTime={currentTime}
@@ -628,7 +857,6 @@ export const App: React.FC = () => {
           </>
         )}
 
-        {/* Allow using Metronome even before loading a track */}
         {!audioBuffer && (
           <MetronomePanel
             isRunning={metroRunning}
